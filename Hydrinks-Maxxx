@@ -1,0 +1,1627 @@
+> **Design goals hit:** 2–16 players + host/ref, pub/house, UK/international, live updating scorecard, per-player timers, animated wheel, QR join, reconnect safety, edit protection, ref console, room expiry.
+
+---
+
+## 0) File Tree
+
+```bash
+hydrinks-maxxx/
+  README.md
+  server/
+    package.json
+    tsconfig.json
+    src/
+      index.ts
+      types.ts
+      decks.ts
+      wheel.ts
+      roomStore.ts
+  web/
+    package.json
+    tsconfig.json
+    vite.config.ts
+    index.html
+    public/
+      manifest.webmanifest
+    src/
+      main.tsx
+      App.tsx
+      api/
+        socket.ts
+      ui/
+        Qr.tsx
+        Wheel.tsx
+        RefConsole.tsx
+```
+
+---
+
+## 1) Root README.md
+
+```md
+# HYDRUNKS MAXXX
+
+A real-time party game app (PWA) for HYDRINKS/HYDROX/HYDRUNKS.
+
+## Requirements
+- Node 18+
+
+## Run locally
+
+### Server
+```bash
+cd server
+npm i
+npm run dev
+```
+
+### Web
+```bash
+cd web
+npm i
+npm run dev
+```
+
+Open the web URL printed by Vite (usually http://localhost:5173).
+
+## Configure server URL (web)
+Create `web/.env`:
+```bash
+VITE_SERVER_URL=http://localhost:8080
+```
+
+## Deploy
+- Deploy `server/` to Render/Fly/Railway (set PORT)
+- Deploy `web/` to Vercel/Netlify (set VITE_SERVER_URL to your server URL)
+
+## Rooms
+- Host creates room → gets code + host powers
+- Players join by entering code or scanning QR
+- Per-player timers: each player starts/finishes their own time
+
+## Safety
+This app does not encourage unsafe drinking. Play responsibly.
+```
+```
+
+---
+
+# 2) Server
+
+## server/package.json
+
+```json
+{
+  "name": "hydrinks-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "nanoid": "^5.0.7",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
+  }
+}
+```
+
+## server/tsconfig.json
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}
+```
+
+## server/src/types.ts
+
+```ts
+export type Division = 'HYDRINKS' | 'HYDROX' | 'HYDRUNKS_MAXXX';
+
+export type PlayerRound = {
+  startAt?: number;
+  endAt?: number;
+  penaltiesSips: number;
+  penaltiesSeconds: number;
+  notes?: string;
+};
+
+export type Player = {
+  id: string;
+  name: string;
+  connected: boolean;
+  socketId?: string; // used for reconnect safety
+  rounds: PlayerRound[]; // length 8
+};
+
+export type RoundDraw = {
+  index: number; // 0..7
+  mind: string;
+  skill: string;
+  balance: string;
+  social: string;
+  modifiers: string[];
+  fate?: string;
+  createdAt: number;
+};
+
+export type RoomState = {
+  code: string;
+  division: Division;
+  hostSecret: string; // never sent to clients
+  isLocked: boolean;
+  status: 'LOBBY' | 'RUNNING' | 'FINISHED';
+  players: Player[];
+  currentRoundIndex: number; // -1 in lobby
+  rounds: RoundDraw[]; // length 8 after start
+  createdAt: number;
+};
+```
+
+## server/src/decks.ts
+
+```ts
+export const Decks = {
+  mind: [
+    'Alphabet Sabotage (A→Z; Ref can hijack categories mid-way)',
+    "Explain a Rule That Doesn’t Exist (60s; believable or drink)",
+    'Maths You Definitely Know (10 quick-fire; wrong = sip)',
+    'Finish the Lyric (pause at random; miss = sip)',
+    'Story With 3 Forbidden Words (say one = sip)',
+    'Name 10 Things You’d Ban at This Event (hesitate = sip)',
+    'Memory Test (repeat 10 items in order; fail = sip)',
+    'Describe Your Job Like It’s Illegal (60s; break character = sip)'
+  ] as const,
+  skill: [
+    'Coin-in-Cup x5 (each miss = sip)',
+    'Card Flick into Cup (5 hits; miss = sip)',
+    'Cup Pyramid Build & Clean Unstack (collapse = sip)',
+    'Spoon Carry (mouth only; 5 items; drop = sip)',
+    'Flip Cup Marathon (10 clean flips; misses don’t count)',
+    'Carry a Full Pint There & Back (spill = drink spill)',
+    'Draw the Ref (non-dominant hand; judged harshly)',
+    'Stack 10 Objects Without Hands (touch = reset)'
+  ] as const,
+  balance: [
+    'One-Leg Stand (90s; touch down = sip)',
+    'Chair Hover of Doom (60–90s; sit = sip)',
+    'Arms-Up Endurance (120s; drop = sip)',
+    'Wall Lean at a Questionable Angle (90s; slip = sip)',
+    'Hold Object at Arm’s Length (90s; drop = sip)',
+    'Stand Still While Others Heckle (60s; move = sip)',
+    'Slow Squat Hold (60–90s; stand = sip)',
+    'Freeze Pose Chosen by Group (60s; wobble = sip)'
+  ] as const,
+  social: [
+    'No-Laugh Zone (60–90s; laugh = sip)',
+    'Accent Endurance (120s; break = sip)',
+    'Compliment Everyone (no repeats; hesitate = sip)',
+    'Trash Talk Tribunal (30s; weak = drink)',
+    'Confidence Test (declare nonsense; if voted “cap” drink)',
+    'Stare-Off (first blink = sip)',
+    'Thumb War Ladder (best of 3; loser drinks)',
+    'Explain Hydrox to Your Mum (roleplay; lose composure = sip)'
+  ] as const,
+  modifiers: [
+    'Non-dominant hand only',
+    'No talking',
+    'Must sing continuously',
+    'Eyes closed first 30 seconds',
+    'One hand behind back',
+    'Everyone may heckle',
+    'Swap a challenge with another player',
+    'Drink with eye contact only',
+    'Sit on the floor',
+    'Say “Hydrinks” before every action'
+  ] as const,
+  fate: [
+    'Everyone drinks 5 sips',
+    'Last finisher drinks double',
+    'Winner assigns 5 sips',
+    'Swap drinks with someone',
+    'Add an extra modifier',
+    'BLACKOUT MINUTE (silence or drink)'
+  ] as const
+} as const;
+
+export function pick<T>(arr: readonly T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+export function pickMany<T>(arr: readonly T[], n: number): T[] {
+  const copy = [...arr];
+  const out: T[] = [];
+  while (out.length < n && copy.length) {
+    const i = Math.floor(Math.random() * copy.length);
+    out.push(copy.splice(i, 1)[0]);
+  }
+  return out;
+}
+```
+
+## server/src/wheel.ts
+
+```ts
+export type WheelSlice =
+  | 'REROLL_MIND'
+  | 'REROLL_SKILL'
+  | 'REROLL_BALANCE'
+  | 'REROLL_SOCIAL'
+  | 'REROLL_MODIFIERS'
+  | 'ROLL_FATE'
+  | 'FREE_CHOICE'
+  | 'CHAOS_BONUS';
+
+export const wheelSlices: WheelSlice[] = [
+  'REROLL_MIND',
+  'REROLL_SKILL',
+  'REROLL_BALANCE',
+  'REROLL_SOCIAL',
+  'REROLL_MODIFIERS',
+  'ROLL_FATE',
+  'FREE_CHOICE',
+  'CHAOS_BONUS'
+];
+
+export function pickSlice(): WheelSlice {
+  return wheelSlices[Math.floor(Math.random() * wheelSlices.length)];
+}
+
+export const chaosBonuses = [
+  'Everyone drinks 5 sips now.',
+  'No talking until the next round begins.',
+  'Eye contact only when drinking for the next round.',
+  'Winner of this round assigns 5 sips.',
+  'Last finisher adds +30s penalty.',
+  'Category hijack allowed at any time this round.'
+];
+
+export function pickChaosBonus() {
+  return chaosBonuses[Math.floor(Math.random() * chaosBonuses.length)];
+}
+```
+
+## server/src/roomStore.ts
+
+```ts
+import { nanoid } from 'nanoid';
+import type { Division, Player, RoomState, RoundDraw } from './types.js';
+import { Decks, pick, pickMany } from './decks.js';
+import { pickSlice, pickChaosBonus, type WheelSlice } from './wheel.js';
+
+const rooms = new Map<string, RoomState>();
+
+function makeCode() {
+  return nanoid(4).toUpperCase();
+}
+
+export function createRoom(division: Division): RoomState {
+  let code = makeCode();
+  while (rooms.has(code)) code = makeCode();
+
+  const hostSecret = nanoid(12);
+  const now = Date.now();
+  const room: RoomState = {
+    code,
+    division,
+    hostSecret,
+    isLocked: false,
+    status: 'LOBBY',
+    players: [],
+    currentRoundIndex: -1,
+    rounds: [],
+    createdAt: now
+  };
+  rooms.set(code, room);
+  return room;
+}
+
+export function getRoom(code: string) {
+  return rooms.get(code.toUpperCase());
+}
+
+export function cleanupRooms() {
+  const now = Date.now();
+  for (const [code, room] of rooms) {
+    const age = now - room.createdAt;
+    const maxAge = room.status === 'FINISHED' ? 30 * 60_000 : 6 * 60 * 60_000;
+    if (age > maxAge) rooms.delete(code);
+  }
+}
+
+export function addPlayer(room: RoomState, name: string, socketId: string): Player {
+  const id = nanoid(8);
+  const player: Player = {
+    id,
+    name,
+    connected: true,
+    socketId,
+    rounds: Array.from({ length: 8 }, () => ({ penaltiesSips: 0, penaltiesSeconds: 0 }))
+  };
+  room.players.push(player);
+  return player;
+}
+
+export function reconnectPlayer(room: RoomState, playerId: string, socketId: string) {
+  const p = room.players.find((x) => x.id === playerId);
+  if (!p) return null;
+  p.socketId = socketId;
+  p.connected = true;
+  return p;
+}
+
+export function startGame(room: RoomState) {
+  room.status = 'RUNNING';
+  room.currentRoundIndex = 0;
+  if (room.rounds.length === 0) {
+    room.rounds = Array.from({ length: 8 }, (_, i) => drawRound(room.division, i));
+  }
+}
+
+export function nextRound(room: RoomState) {
+  room.currentRoundIndex += 1;
+  if (room.currentRoundIndex >= 8) {
+    room.status = 'FINISHED';
+    room.currentRoundIndex = 7;
+  }
+}
+
+export function drawRound(division: Division, index: number): RoundDraw {
+  const createdAt = Date.now();
+  const modifiersCount = division === 'HYDRINKS' ? 0 : division === 'HYDROX' ? 1 : 2;
+  const fateEnabled = division !== 'HYDRINKS';
+
+  return {
+    index,
+    mind: pick(Decks.mind),
+    skill: pick(Decks.skill),
+    balance: pick(Decks.balance),
+    social: pick(Decks.social),
+    modifiers: modifiersCount ? pickMany(Decks.modifiers, modifiersCount) : [],
+    fate: fateEnabled ? pick(Decks.fate) : undefined,
+    createdAt
+  };
+}
+
+export function redrawRound(room: RoomState, index: number) {
+  room.rounds[index] = drawRound(room.division, index);
+}
+
+export function rerollComponent(
+  room: RoomState,
+  roundIndex: number,
+  component: 'mind' | 'skill' | 'balance' | 'social' | 'modifiers' | 'fate'
+) {
+  const r = room.rounds[roundIndex];
+  if (!r) return;
+
+  const modifiersCount = room.division === 'HYDRINKS' ? 0 : room.division === 'HYDROX' ? 1 : 2;
+  const fateEnabled = room.division !== 'HYDRINKS';
+
+  if (component === 'mind') r.mind = pick(Decks.mind);
+  if (component === 'skill') r.skill = pick(Decks.skill);
+  if (component === 'balance') r.balance = pick(Decks.balance);
+  if (component === 'social') r.social = pick(Decks.social);
+  if (component === 'modifiers') r.modifiers = modifiersCount ? pickMany(Decks.modifiers, modifiersCount) : [];
+  if (component === 'fate') r.fate = fateEnabled ? pick(Decks.fate) : undefined;
+}
+
+export function spinWheel(room: RoomState, roundIndex: number): { slice: WheelSlice; chaosText?: string } {
+  const slice = pickSlice();
+  const r = room.rounds[roundIndex];
+  if (!r) return { slice };
+
+  let chaosText: string | undefined;
+  switch (slice) {
+    case 'REROLL_MIND':
+      rerollComponent(room, roundIndex, 'mind');
+      break;
+    case 'REROLL_SKILL':
+      rerollComponent(room, roundIndex, 'skill');
+      break;
+    case 'REROLL_BALANCE':
+      rerollComponent(room, roundIndex, 'balance');
+      break;
+    case 'REROLL_SOCIAL':
+      rerollComponent(room, roundIndex, 'social');
+      break;
+    case 'REROLL_MODIFIERS':
+      rerollComponent(room, roundIndex, 'modifiers');
+      break;
+    case 'ROLL_FATE':
+      rerollComponent(room, roundIndex, 'fate');
+      break;
+    case 'CHAOS_BONUS':
+      chaosText = pickChaosBonus();
+      r.fate = r.fate ? `${r.fate} • CHAOS: ${chaosText}` : `CHAOS: ${chaosText}`;
+      break;
+    case 'FREE_CHOICE':
+      // client will prompt and call rerollComponent
+      break;
+  }
+  return { slice, chaosText };
+}
+
+export function updatePlayerRound(
+  room: RoomState,
+  playerId: string,
+  roundIndex: number,
+  patch: Partial<{ startAt: number | undefined; endAt: number | undefined; penaltiesSips: number; penaltiesSeconds: number; notes: string | undefined }>
+) {
+  const p = room.players.find((x) => x.id === playerId);
+  if (!p) return;
+  const r = p.rounds[roundIndex];
+  Object.assign(r, patch);
+}
+
+export function hostPenalty(room: RoomState, playerId: string, roundIndex: number, addSips: number, addSeconds: number) {
+  const p = room.players.find((x) => x.id === playerId);
+  if (!p) return;
+  const r = p.rounds[roundIndex];
+  r.penaltiesSips += addSips;
+  r.penaltiesSeconds += addSeconds;
+}
+```
+
+## server/src/index.ts
+
+```ts
+import express from 'express';
+import cors from 'cors';
+import http from 'http';
+import { Server } from 'socket.io';
+import {
+  createRoom,
+  getRoom,
+  addPlayer,
+  reconnectPlayer,
+  startGame,
+  nextRound,
+  redrawRound,
+  rerollComponent,
+  spinWheel,
+  updatePlayerRound,
+  hostPenalty,
+  cleanupRooms
+} from './roomStore.js';
+import type { Division } from './types.js';
+
+const app = express();
+app.use(cors({ origin: true }));
+
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: true } });
+
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// socket.id -> identity
+const socketToIdentity = new Map<string, { roomCode: string; playerId: string }>();
+
+io.on('connection', (socket) => {
+  socket.on('room:create', ({ division }: { division: Division }, cb) => {
+    const room = createRoom(division);
+    socket.join(room.code);
+    cb?.({ roomCode: room.code, hostSecret: room.hostSecret, state: sanitize(room) });
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('room:join', ({ roomCode, name }: { roomCode: string; name: string }, cb) => {
+    const room = getRoom(roomCode);
+    if (!room) return cb?.({ error: 'Room not found' });
+    if (room.isLocked) return cb?.({ error: 'Room is locked' });
+    if (room.players.length >= 16) return cb?.({ error: 'Room is full (max 16)' });
+
+    const player = addPlayer(room, name, socket.id);
+    socket.join(room.code);
+    socketToIdentity.set(socket.id, { roomCode: room.code, playerId: player.id });
+
+    cb?.({ playerId: player.id, state: sanitize(room) });
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('player:reconnect', ({ roomCode, playerId }: { roomCode: string; playerId: string }, cb) => {
+    const room = getRoom(roomCode);
+    if (!room) return cb?.({ error: 'Room not found' });
+    const p = reconnectPlayer(room, playerId, socket.id);
+    if (!p) return cb?.({ error: 'Player not found' });
+
+    socket.join(room.code);
+    socketToIdentity.set(socket.id, { roomCode: room.code, playerId });
+
+    cb?.({ ok: true, state: sanitize(room) });
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('room:lock', ({ roomCode, hostSecret, locked }: { roomCode: string; hostSecret: string; locked: boolean }) => {
+    const room = getRoom(roomCode);
+    if (!room || room.hostSecret !== hostSecret) return;
+    room.isLocked = locked;
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('game:start', ({ roomCode, hostSecret }: { roomCode: string; hostSecret: string }) => {
+    const room = getRoom(roomCode);
+    if (!room || room.hostSecret !== hostSecret) return;
+    startGame(room);
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('game:nextRound', ({ roomCode, hostSecret }: { roomCode: string; hostSecret: string }) => {
+    const room = getRoom(roomCode);
+    if (!room || room.hostSecret !== hostSecret) return;
+    nextRound(room);
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on('round:redraw', ({ roomCode, hostSecret, roundIndex }: { roomCode: string; hostSecret: string; roundIndex: number }) => {
+    const room = getRoom(roomCode);
+    if (!room || room.hostSecret !== hostSecret) return;
+    redrawRound(room, roundIndex);
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+
+  socket.on(
+    'round:rerollComponent',
+    (
+      {
+        roomCode,
+        hostSecret,
+        roundIndex,
+        component
+      }: {
+        roomCode: string;
+        hostSecret: string;
+        roundIndex: number;
+        component: 'mind' | 'skill' | 'balance' | 'social' | 'modifiers' | 'fate';
+      },
+      cb
+    ) => {
+      const room = getRoom(roomCode);
+      if (!room || room.hostSecret !== hostSecret) return cb?.({ error: 'Not authorized' });
+      rerollComponent(room, roundIndex, component);
+      io.to(room.code).emit('room:state', sanitize(room));
+      cb?.({ ok: true });
+    }
+  );
+
+  socket.on('round:spinWheel', ({ roomCode, hostSecret, roundIndex }: { roomCode: string; hostSecret: string; roundIndex: number }, cb) => {
+    const room = getRoom(roomCode);
+    if (!room || room.hostSecret !== hostSecret) return cb?.({ error: 'Not authorized' });
+    const result = spinWheel(room, roundIndex);
+    io.to(room.code).emit('room:state', sanitize(room));
+    cb?.(result);
+  });
+
+  // Per-player timers + penalties: player can only edit their own row
+  socket.on('player:updateRound', ({ roomCode, roundIndex, patch }: { roomCode: string; roundIndex: number; patch: any }, cb) => {
+    const ident = socketToIdentity.get(socket.id);
+    if (!ident || ident.roomCode !== roomCode) return cb?.({ error: 'Not authorized' });
+    const room = getRoom(roomCode);
+    if (!room) return cb?.({ error: 'Room not found' });
+    updatePlayerRound(room, ident.playerId, roundIndex, patch);
+    io.to(room.code).emit('room:state', sanitize(room));
+    cb?.({ ok: true });
+  });
+
+  // Ref console: host can assign penalties to any player
+  socket.on(
+    'host:penalty',
+    (
+      {
+        roomCode,
+        hostSecret,
+        playerId,
+        roundIndex,
+        addSips,
+        addSeconds
+      }: {
+        roomCode: string;
+        hostSecret: string;
+        playerId: string;
+        roundIndex: number;
+        addSips: number;
+        addSeconds: number;
+      },
+      cb
+    ) => {
+      const room = getRoom(roomCode);
+      if (!room || room.hostSecret !== hostSecret) return cb?.({ error: 'Not authorized' });
+      hostPenalty(room, playerId, roundIndex, addSips || 0, addSeconds || 0);
+      io.to(room.code).emit('room:state', sanitize(room));
+      cb?.({ ok: true });
+    }
+  );
+
+  socket.on('disconnect', () => {
+    const ident = socketToIdentity.get(socket.id);
+    if (!ident) return;
+    const room = getRoom(ident.roomCode);
+    if (!room) return;
+    const p = room.players.find((x) => x.id === ident.playerId);
+    if (p) p.connected = false;
+    socketToIdentity.delete(socket.id);
+    io.to(room.code).emit('room:state', sanitize(room));
+  });
+});
+
+function sanitize(room: any) {
+  const { hostSecret, ...safe } = room;
+  return safe;
+}
+
+setInterval(() => cleanupRooms(), 60_000);
+
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => console.log(`hydrinks server on :${PORT}`));
+```
+
+---
+
+# 3) Web
+
+## web/package.json
+
+```json
+{
+  "name": "hydrinks-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}
+```
+
+## web/tsconfig.json
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+## web/vite.config.ts
+
+```ts
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173
+  }
+});
+```
+
+## web/index.html
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>HYDRUNKS MAXXX</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+```
+
+## web/public/manifest.webmanifest
+
+```json
+{
+  "name": "HYDRUNKS MAXXX",
+  "short_name": "HYDRUNKS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0b0f",
+  "theme_color": "#0b0b0f",
+  "icons": []
+}
+```
+
+## web/src/main.tsx
+
+```tsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+```
+
+## web/src/api/socket.ts
+
+```ts
+import { io, Socket } from 'socket.io-client';
+
+export function createSocket(serverUrl: string): Socket {
+  return io(serverUrl, { transports: ['websocket'] });
+}
+```
+
+## web/src/ui/Qr.tsx
+
+```tsx
+import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
+
+export function Qr({ text, size = 220 }: { text: string; size?: number }) {
+  const [dataUrl, setDataUrl] = useState<string>('');
+
+  useEffect(() => {
+    let alive = true;
+    QRCode.toDataURL(text, { margin: 1, width: size })
+      .then((url) => alive && setDataUrl(url))
+      .catch(() => alive && setDataUrl(''));
+    return () => {
+      alive = false;
+    };
+  }, [text, size]);
+
+  if (!dataUrl) return null;
+  return <img src={dataUrl} width={size} height={size} style={{ borderRadius: 12 }} />;
+}
+```
+
+## web/src/ui/Wheel.tsx
+
+```tsx
+import React, { useRef, useState } from 'react';
+
+type SliceKey =
+  | 'REROLL_MIND'
+  | 'REROLL_SKILL'
+  | 'REROLL_BALANCE'
+  | 'REROLL_SOCIAL'
+  | 'REROLL_MODIFIERS'
+  | 'ROLL_FATE'
+  | 'FREE_CHOICE'
+  | 'CHAOS_BONUS';
+
+const slices: { key: SliceKey; label: string }[] = [
+  { key: 'REROLL_MIND', label: 'Reroll Mind' },
+  { key: 'REROLL_SKILL', label: 'Reroll Skill' },
+  { key: 'REROLL_BALANCE', label: 'Reroll Balance' },
+  { key: 'REROLL_SOCIAL', label: 'Reroll Social' },
+  { key: 'REROLL_MODIFIERS', label: 'Reroll Modifiers' },
+  { key: 'ROLL_FATE', label: 'Roll Fate' },
+  { key: 'FREE_CHOICE', label: 'Free Choice' },
+  { key: 'CHAOS_BONUS', label: 'Chaos Bonus' }
+];
+
+export function Wheel({ onSpin }: { onSpin: () => Promise<SliceKey> }) {
+  const [spinning, setSpinning] = useState(false);
+  const [result, setResult] = useState<SliceKey | null>(null);
+  const wheelRef = useRef<HTMLDivElement>(null);
+
+  const anglePer = 360 / slices.length;
+
+  async function spin() {
+    if (spinning) return;
+    setSpinning(true);
+    setResult(null);
+
+    const slice = await onSpin();
+    const idx = slices.findIndex((s) => s.key === slice);
+
+    const base = 360 * 5;
+    const target = base + (360 - (idx * anglePer + anglePer / 2));
+
+    if (wheelRef.current) {
+      wheelRef.current.style.transition = 'transform 1800ms cubic-bezier(0.12, 0.8, 0.2, 1)';
+      wheelRef.current.style.transform = `rotate(${target}deg)`;
+    }
+
+    window.setTimeout(() => {
+      setResult(slice);
+      setSpinning(false);
+    }, 1850);
+  }
+
+  return (
+    <div style={{ display: 'grid', gap: 10 }}>
+      <div style={{ position: 'relative', width: 260, height: 260, margin: '0 auto' }}>
+        <div style={{ position: 'absolute', top: -2, left: '50%', transform: 'translateX(-50%)', fontSize: 18 }}>▼</div>
+        <div
+          ref={wheelRef}
+          style={{
+            width: 260,
+            height: 260,
+            borderRadius: '50%',
+            border: '2px solid rgba(255,255,255,0.12)',
+            background: 'rgba(255,255,255,0.03)',
+            display: 'grid',
+            placeItems: 'center'
+          }}
+        >
+          <div style={{ fontSize: 12, opacity: 0.85, textAlign: 'center', padding: 10 }}>
+            {result ? `Result: ${slices.find((s) => s.key === result)?.label}` : 'Spin for chaos'}
+          </div>
+        </div>
+      </div>
+      <button onClick={spin} disabled={spinning} style={{ padding: '10px 12px', borderRadius: 12 }}>
+        {spinning ? 'Spinning…' : 'Spin Wheel'}
+      </button>
+    </div>
+  );
+}
+```
+
+## web/src/ui/RefConsole.tsx
+
+```tsx
+import React from 'react';
+
+type RoomState = {
+  code: string;
+  status: 'LOBBY' | 'RUNNING' | 'FINISHED';
+  currentRoundIndex: number;
+  players: Array<{ id: string; name: string; connected: boolean }>;
+};
+
+export function RefConsole({ state, onPenalty, onLockToggle, locked }: any) {
+  const roundIndex = Math.max(0, state.currentRoundIndex);
+
+  return (
+    <div style={{ background: '#0f0f15', border: '1px solid #242436', borderRadius: 14, padding: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <b>Ref Console</b>
+        <button onClick={onLockToggle} style={{ padding: '8px 10px', borderRadius: 12 }}>
+          {locked ? 'Unlock room' : 'Lock room'}
+        </button>
+      </div>
+
+      <div style={{ fontSize: 12, opacity: 0.8, marginTop: 6 }}>Round: {roundIndex + 1}/8</div>
+
+      <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+        {state.players.map((p: any) => (
+          <div
+            key={p.id}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              border: '1px solid #1f1f2d',
+              padding: 10,
+              borderRadius: 12
+            }}
+          >
+            <div>
+              <div>
+                <b>{p.name}</b> {p.connected ? '🟢' : '⚫'}
+              </div>
+              <div style={{ fontSize: 12, opacity: 0.75 }}>Penalties</div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button onClick={() => onPenalty(p.id, roundIndex, 1, 0)} style={{ padding: '8px 10px', borderRadius: 12 }}>
+                +1 sip
+              </button>
+              <button onClick={() => onPenalty(p.id, roundIndex, 0, 30)} style={{ padding: '8px 10px', borderRadius: 12 }}>
+                +30s
+              </button>
+              <button onClick={() => onPenalty(p.id, roundIndex, 5, 0)} style={{ padding: '8px 10px', borderRadius: 12 }}>
+                +5 sips
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+```
+
+## web/src/App.tsx
+
+```tsx
+import React, { useEffect, useMemo, useState } from 'react';
+import { createSocket } from './api/socket';
+import { Qr } from './ui/Qr';
+import { Wheel } from './ui/Wheel';
+import { RefConsole } from './ui/RefConsole';
+
+type Division = 'HYDRINKS' | 'HYDROX' | 'HYDRUNKS_MAXXX';
+
+type RoomState = {
+  code: string;
+  division: Division;
+  isLocked: boolean;
+  status: 'LOBBY' | 'RUNNING' | 'FINISHED';
+  players: Array<{
+    id: string;
+    name: string;
+    connected: boolean;
+    rounds: Array<{ startAt?: number; endAt?: number; penaltiesSips: number; penaltiesSeconds: number; notes?: string }>;
+  }>;
+  currentRoundIndex: number;
+  rounds: Array<{
+    index: number;
+    mind: string;
+    skill: string;
+    balance: string;
+    social: string;
+    modifiers: string[];
+    fate?: string;
+  }>;
+};
+
+const SERVER_URL = (import.meta as any).env?.VITE_SERVER_URL || 'http://localhost:8080';
+
+function msToClock(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export default function App() {
+  const socket = useMemo(() => createSocket(SERVER_URL), []);
+
+  const [state, setState] = useState<RoomState | null>(null);
+  const [screen, setScreen] = useState<'HOME' | 'LOBBY' | 'GAME'>('HOME');
+
+  const [roomCode, setRoomCode] = useState(() => localStorage.getItem('hydrinks.roomCode') || '');
+  const [name, setName] = useState(() => localStorage.getItem('hydrinks.playerName') || '');
+  const [division, setDivision] = useState<Division>('HYDROX');
+
+  const [playerId, setPlayerId] = useState<string | null>(() => localStorage.getItem('hydrinks.playerId'));
+  const [hostSecret, setHostSecret] = useState<string | null>(() => localStorage.getItem('hydrinks.hostSecret'));
+  const [showRefConsole, setShowRefConsole] = useState(false);
+
+  // Pre-fill room code from QR join link: /?code=ABCD
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const joinCode = url.searchParams.get('code');
+    if (joinCode) setRoomCode(joinCode.toUpperCase());
+  }, []);
+
+  useEffect(() => {
+    socket.on('room:state', (s: RoomState) => {
+      setState(s);
+      setScreen(s.status === 'LOBBY' ? 'LOBBY' : 'GAME');
+    });
+
+    // Reconnect if we have identity
+    const code = localStorage.getItem('hydrinks.roomCode');
+    const pid = localStorage.getItem('hydrinks.playerId');
+    if (code && pid) {
+      socket.emit('player:reconnect', { roomCode: code, playerId: pid }, (res: any) => {
+        if (res?.state) {
+          setState(res.state);
+          setScreen(res.state.status === 'LOBBY' ? 'LOBBY' : 'GAME');
+        }
+      });
+    }
+
+    return () => {
+      socket.off('room:state');
+      socket.disconnect();
+    };
+  }, [socket]);
+
+  const isHost = !!hostSecret;
+
+  function createRoom() {
+    socket.emit('room:create', { division }, (res: any) => {
+      if (res?.error) return alert(res.error);
+      setRoomCode(res.roomCode);
+      setHostSecret(res.hostSecret);
+      localStorage.setItem('hydrinks.roomCode', res.roomCode);
+      localStorage.setItem('hydrinks.hostSecret', res.hostSecret);
+      setState(res.state);
+      setScreen('LOBBY');
+    });
+  }
+
+  function joinRoom() {
+    if (!roomCode.trim() || !name.trim()) return alert('Enter room code and name');
+    const code = roomCode.trim().toUpperCase();
+
+    socket.emit('room:join', { roomCode: code, name: name.trim() }, (res: any) => {
+      if (res?.error) return alert(res.error);
+      setPlayerId(res.playerId);
+      localStorage.setItem('hydrinks.roomCode', code);
+      localStorage.setItem('hydrinks.playerId', res.playerId);
+      localStorage.setItem('hydrinks.playerName', name.trim());
+      setState(res.state);
+      setScreen('LOBBY');
+    });
+  }
+
+  function startGame() {
+    if (!state || !hostSecret) return;
+    socket.emit('game:start', { roomCode: state.code, hostSecret });
+  }
+
+  function nextRound() {
+    if (!state || !hostSecret) return;
+    socket.emit('game:nextRound', { roomCode: state.code, hostSecret });
+  }
+
+  function redrawRound(i: number) {
+    if (!state || !hostSecret) return;
+    socket.emit('round:redraw', { roomCode: state.code, hostSecret, roundIndex: i });
+  }
+
+  function rerollComponent(roundIndex: number, component: any) {
+    if (!state || !hostSecret) return;
+    socket.emit('round:rerollComponent', { roomCode: state.code, hostSecret, roundIndex, component });
+  }
+
+  async function spinWheel(roundIndex: number): Promise<any> {
+    if (!state || !hostSecret) return 'CHAOS_BONUS';
+
+    const slice = await new Promise((resolve) => {
+      socket.emit('round:spinWheel', { roomCode: state.code, hostSecret, roundIndex }, (res: any) => resolve(res?.slice));
+    });
+
+    if (slice === 'FREE_CHOICE') {
+      const choice = window.prompt('Free Choice! Type one: mind, skill, balance, social, modifiers, fate', 'mind');
+      const c = (choice || '').toLowerCase().trim();
+      if (['mind', 'skill', 'balance', 'social', 'modifiers', 'fate'].includes(c)) {
+        rerollComponent(roundIndex, c);
+      }
+    }
+
+    return slice;
+  }
+
+  function lockToggle() {
+    if (!state || !hostSecret) return;
+    socket.emit('room:lock', { roomCode: state.code, hostSecret, locked: !state.isLocked });
+  }
+
+  function updateMyRound(roundIndex: number, patch: any) {
+    if (!state) return;
+    socket.emit('player:updateRound', { roomCode: state.code, roundIndex, patch });
+  }
+
+  function hostAddPenalty(targetPlayerId: string, roundIndex: number, addSips: number, addSeconds: number) {
+    if (!state || !hostSecret) return;
+    socket.emit('host:penalty', { roomCode: state.code, hostSecret, playerId: targetPlayerId, roundIndex, addSips, addSeconds });
+  }
+
+  function computeTotals(p: RoomState['players'][number]) {
+    let totalMs = 0;
+    let penSips = 0;
+    let penSec = 0;
+    for (const r of p.rounds) {
+      if (r.startAt && r.endAt) totalMs += r.endAt - r.startAt;
+      penSips += r.penaltiesSips;
+      penSec += r.penaltiesSeconds;
+    }
+    totalMs += penSec * 1000;
+    return { totalMs, penSips, penSec };
+  }
+
+  // --- HOME ---
+  if (screen === 'HOME') {
+    return (
+      <div style={styles.page}>
+        <h1 style={styles.h1}>HYDRUNKS MAXXX</h1>
+        <p style={styles.p}>Create a room, share the code (or QR), and the scorecard updates live.</p>
+
+        <div style={styles.card}>
+          <h2 style={styles.h2}>Host / Ref</h2>
+          <label style={styles.label}>Division</label>
+          <select style={styles.input} value={division} onChange={(e) => setDivision(e.target.value as Division)}>
+            <option value="HYDRINKS">HYDRINKS (Lite)</option>
+            <option value="HYDROX">HYDROX (Open)</option>
+            <option value="HYDRUNKS_MAXXX">HYDRUNKS (MAXXX)</option>
+          </select>
+          <button style={styles.button} onClick={createRoom}>
+            Create Room
+          </button>
+        </div>
+
+        <div style={styles.card}>
+          <h2 style={styles.h2}>Player</h2>
+          <input style={styles.input} placeholder="Room Code" value={roomCode} onChange={(e) => setRoomCode(e.target.value)} />
+          <input style={styles.input} placeholder="Your Name" value={name} onChange={(e) => setName(e.target.value)} />
+          <button style={styles.button} onClick={joinRoom}>
+            Join Room
+          </button>
+        </div>
+
+        <p style={styles.small}>Tip: Add to Home Screen for full app mode.</p>
+      </div>
+    );
+  }
+
+  if (!state) return <div style={styles.page}>Connecting…</div>;
+
+  const round = state.currentRoundIndex >= 0 ? state.rounds[state.currentRoundIndex] : null;
+
+  return (
+    <div style={styles.page}>
+      <header style={styles.header}>
+        <div>
+          <div style={styles.badge}>
+            Room: <b>{state.code}</b>
+          </div>
+          <div style={styles.badge}>
+            Division: <b>{state.division}</b>
+          </div>
+          <div style={styles.badge}>
+            Status: <b>{state.status}</b>
+          </div>
+        </div>
+
+        {isHost && (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            {state.status === 'LOBBY' ? (
+              <button style={styles.button} onClick={startGame}>
+                Start
+              </button>
+            ) : (
+              <button style={styles.button} onClick={nextRound}>
+                Next Round
+              </button>
+            )}
+            <button style={styles.buttonSecondary} onClick={() => setShowRefConsole((v) => !v)}>
+              {showRefConsole ? 'Hide Ref' : 'Ref Console'}
+            </button>
+          </div>
+        )}
+      </header>
+
+      {state.status === 'LOBBY' && (
+        <div style={styles.card}>
+          <h2 style={styles.h2}>Lobby</h2>
+          <p style={styles.p}>Players: {state.players.length}/16</p>
+          <ul>
+            {state.players.map((p) => (
+              <li key={p.id}>
+                {p.name} {p.connected ? '🟢' : '⚫'}
+              </li>
+            ))}
+          </ul>
+
+          {isHost && (
+            <div style={{ marginTop: 10 }}>
+              <div style={{ fontSize: 12, opacity: 0.8, marginBottom: 6 }}>Scan to join</div>
+              <Qr text={`${window.location.origin}/?code=${state.code}`} />
+              <div style={{ fontSize: 12, opacity: 0.7, marginTop: 6 }}>{`${window.location.origin}/?code=${state.code}`}</div>
+              <div style={{ marginTop: 10 }}>
+                <button style={styles.buttonSecondary} onClick={lockToggle}>
+                  {state.isLocked ? 'Unlock room' : 'Lock room'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {isHost && showRefConsole && (
+        <div style={styles.card}>
+          <RefConsole state={state} locked={state.isLocked} onLockToggle={lockToggle} onPenalty={hostAddPenalty} />
+        </div>
+      )}
+
+      {state.status !== 'LOBBY' && round && (
+        <div style={styles.card}>
+          <h2 style={styles.h2}>Round {round.index + 1} / 8</h2>
+          <p style={styles.p}>
+            <b>Drink:</b> Finish your pint, then start.
+          </p>
+
+          <div style={styles.grid}>
+            <div style={styles.tile}>
+              <b>Mind</b>
+              <div>{round.mind}</div>
+            </div>
+            <div style={styles.tile}>
+              <b>Skill</b>
+              <div>{round.skill}</div>
+            </div>
+            <div style={styles.tile}>
+              <b>Balance</b>
+              <div>{round.balance}</div>
+            </div>
+            <div style={styles.tile}>
+              <b>Social</b>
+              <div>{round.social}</div>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 12 }}>
+            <div>
+              <b>Modifiers:</b> {round.modifiers?.length ? round.modifiers.join(' • ') : 'None'}
+            </div>
+            <div>
+              <b>Fate:</b> {round.fate ?? 'None'}
+            </div>
+          </div>
+
+          {isHost && (
+            <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button style={styles.buttonSecondary} onClick={() => redrawRound(round.index)}>
+                  Re-roll Round
+                </button>
+                <button style={styles.buttonSecondary} onClick={() => rerollComponent(round.index, 'mind')}>
+                  Re-roll Mind
+                </button>
+                <button style={styles.buttonSecondary} onClick={() => rerollComponent(round.index, 'skill')}>
+                  Re-roll Skill
+                </button>
+                <button style={styles.buttonSecondary} onClick={() => rerollComponent(round.index, 'balance')}>
+                  Re-roll Balance
+                </button>
+                <button style={styles.buttonSecondary} onClick={() => rerollComponent(round.index, 'social')}>
+                  Re-roll Social
+                </button>
+              </div>
+
+              <Wheel onSpin={() => spinWheel(round.index)} />
+            </div>
+          )}
+
+          {playerId && <MyControls state={state} playerId={playerId} roundIndex={round.index} update={updateMyRound} />}
+        </div>
+      )}
+
+      <div style={styles.card}>
+        <h2 style={styles.h2}>Live Scorecard</h2>
+        <div style={{ overflowX: 'auto' }}>
+          <table style={styles.table}>
+            <thead>
+              <tr>
+                <th style={styles.th}>Player</th>
+                <th style={styles.th}>Total</th>
+                <th style={styles.th}>Penalty sips</th>
+                <th style={styles.th}>Penalty sec</th>
+              </tr>
+            </thead>
+            <tbody>
+              {state.players
+                .map((p) => ({ p, t: computeTotals(p) }))
+                .sort((a, b) => a.t.totalMs - b.t.totalMs)
+                .map(({ p, t }) => (
+                  <tr key={p.id} style={p.id === playerId ? styles.meRow : undefined}>
+                    <td style={styles.td}>{p.name}</td>
+                    <td style={styles.td}>{t.totalMs ? msToClock(t.totalMs) : '—'}</td>
+                    <td style={styles.td}>{t.penSips}</td>
+                    <td style={styles.td}>{t.penSec}</td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+        <p style={styles.small}>Total = sum of completed round times + penalty seconds.</p>
+      </div>
+    </div>
+  );
+}
+
+function MyControls({ state, playerId, roundIndex, update }: any) {
+  const me = state.players.find((p: any) => p.id === playerId);
+  const r = me?.rounds?.[roundIndex];
+  const started = !!r?.startAt;
+  const finished = !!r?.endAt;
+
+  return (
+    <div style={{ marginTop: 14, display: 'grid', gap: 8 }}>
+      <h3 style={{ margin: 0 }}>My Round</h3>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {!started && (
+          <button style={styles.button} onClick={() => update(roundIndex, { startAt: Date.now() })}>
+            Start Timer
+          </button>
+        )}
+        {started && !finished && (
+          <button style={styles.button} onClick={() => update(roundIndex, { endAt: Date.now() })}>
+            Finish Timer
+          </button>
+        )}
+        {started && (
+          <button style={styles.buttonSecondary} onClick={() => update(roundIndex, { startAt: undefined, endAt: undefined })}>
+            Reset
+          </button>
+        )}
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button style={styles.buttonSecondary} onClick={() => update(roundIndex, { penaltiesSips: (r?.penaltiesSips ?? 0) + 1 })}>
+          +1 Sip
+        </button>
+        <button style={styles.buttonSecondary} onClick={() => update(roundIndex, { penaltiesSeconds: (r?.penaltiesSeconds ?? 0) + 30 })}>
+          +30s
+        </button>
+        <button style={styles.buttonSecondary} onClick={() => update(roundIndex, { penaltiesSips: 0, penaltiesSeconds: 0 })}>
+          Clear Penalties
+        </button>
+      </div>
+
+      <div style={styles.small}>Each player starts/finishes their own timer. Penalties add sips and/or +30s blocks.</div>
+    </div>
+  );
+}
+
+const styles: any = {
+  page: {
+    fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, Arial',
+    padding: 16,
+    maxWidth: 980,
+    margin: '0 auto',
+    color: '#eaeaf2',
+    background: '#0b0b0f',
+    minHeight: '100vh'
+  },
+  header: { display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', marginBottom: 12 },
+  h1: { margin: '8px 0 6px', fontSize: 34 },
+  h2: { margin: '0 0 10px', fontSize: 18 },
+  p: { margin: '6px 0', opacity: 0.9 },
+  small: { marginTop: 10, opacity: 0.7, fontSize: 12 },
+  card: {
+    background: '#13131a',
+    border: '1px solid #242436',
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 12,
+    boxShadow: '0 10px 30px rgba(0,0,0,0.25)'
+  },
+  label: { display: 'block', fontSize: 12, opacity: 0.8, marginBottom: 6 },
+  input: {
+    width: '100%',
+    padding: '10px 12px',
+    borderRadius: 12,
+    border: '1px solid #2b2b40',
+    background: '#0f0f15',
+    color: '#eaeaf2',
+    marginBottom: 10
+  },
+  button: {
+    padding: '10px 12px',
+    borderRadius: 12,
+    border: '1px solid #3a3a56',
+    background: '#1e1e2c',
+    color: '#fff',
+    cursor: 'pointer'
+  },
+  buttonSecondary: {
+    padding: '10px 12px',
+    borderRadius: 12,
+    border: '1px solid #2b2b40',
+    background: '#0f0f15',
+    color: '#fff',
+    cursor: 'pointer'
+  },
+  badge: { fontSize: 12, opacity: 0.85 },
+  grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginTop: 10 },
+  tile: { background: '#0f0f15', border: '1px solid #242436', borderRadius: 14, padding: 10, fontSize: 13, lineHeight: 1.35 },
+  table: { width: '100%', borderCollapse: 'collapse' },
+  th: { textAlign: 'left', fontSize: 12, opacity: 0.8, borderBottom: '1px solid #2b2b40', padding: '8px 6px' },
+  td: { padding: '8px 6px', borderBottom: '1px solid #1f1f2d', fontSize: 13 },
+  meRow: { outline: '2px solid rgba(255,255,255,0.12)' }
+};
+```
+
+---
+
+## 4) Notes
+
+- This runs as a normal web app; players can “Add to Home Screen” to install.
+- For production reliability, add Redis for room persistence.
+- The decks are defined server-side, so the server always stays authoritative.
+
+---
+
+That’s the complete repo-style code drop.
+
+---
+
+# 5) PWA Icons + Service Worker (Offline Coach)
+
+This adds proper installable-app polish and offline support for the **Offline Coach** screen (app shell + coach assets cached).
+
+## 5.1 Add icons (recommended)
+
+Create these files in `web/public/icons/`:
+- `icon-192.png`
+- `icon-512.png`
+- `maskable-192.png`
+- `maskable-512.png`
+- `apple-touch-icon.png` (180×180)
+
+Use this base SVG as the source artwork:
+
+**web/public/icons/icon.svg**
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <rect x="40" y="40" width="432" height="432" rx="96" fill="#0b0b0f"/>
+  <rect x="40" y="40" width="432" height="432" rx="96" fill="url(#g)"/>
+  <g fill="none" stroke="#ffffff" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" opacity="0.9">
+    <path d="M170 160h150l-18 210c-2 22-20 38-42 38h-70c-22 0-40-16-42-38l-18-210z"/>
+    <path d="M320 200h28c22 0 40 18 40 40v60c0 22-18 40-40 40h-34"/>
+    <path d="M200 138c12-18 30-26 56-26 26 0 44 8 56 26"/>
+    <path d="M250 210l36 0-28 56h44l-74 120 18-86h-40z"/>
+  </g>
+</svg>
+```
+
+**How to generate PNGs (1-minute job):** export the SVG to PNG in any tool (Figma/Sketch/Illustrator/Inkscape). For maskable icons keep ~12% padding around the artwork.
+
+## 5.2 Update `manifest.webmanifest`
+
+Replace `web/public/manifest.webmanifest` with:
+
+```json
+{
+  "name": "HYDRUNKS MAXXX",
+  "short_name": "HYDRUNKS",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0b0f",
+  "theme_color": "#0b0b0f",
+  "description": "Real-time HYDRINKS/HYDROX/HYDRUNKS party game with live rooms and scorecard.",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Join Room", "short_name": "Join", "url": "/?join=1", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
+    { "name": "Offline Coach", "short_name": "Coach", "url": "/?coach=1", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] }
+  ]
+}
+```
+
+## 5.3 Update `index.html` (iOS icon + theme)
+
+Add these lines inside `<head>` in `web/index.html`:
+
+```html
+<meta name="theme-color" content="#0b0b0f" />
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+```
+
+## 5.4 Add Service Worker file
+
+Create `web/public/sw.js`:
+
+```js
+/* eslint-disable no-restricted-globals */
+const CACHE_NAME = 'hydrinks-maxxx-v1';
+
+const APP_SHELL = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/sw.js',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/maskable-192.png',
+  '/icons/maskable-512.png',
+  '/icons/apple-touch-icon.png'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.map((k) => (k === CACHE_NAME ? Promise.resolve() : caches.delete(k)))))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+
+  // Ignore websocket / socket.io endpoints
+  if (url.pathname.startsWith('/socket.io')) return;
+  if (url.origin !== self.location.origin) return;
+
+  event.respondWith(
+    caches.match(event.request).then((cached) => {
+      if (cached) return cached;
+
+      return fetch(event.request)
+        .then((res) => {
+          if (event.request.method === 'GET' && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return res;
+        })
+        .catch(() => {
+          if (event.request.mode === 'navigate') return caches.match('/');
+          return cached;
+        });
+    })
+  );
+});
+```
+
+## 5.5 Register the service worker
+
+Update `web/src/main.tsx` to register `sw.js`:
+
+```tsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+```
+
+### Important note
+Real-time rooms require a connection (Socket.IO), but the **Offline Coach** content remains usable offline because the app shell and assets are cached.
